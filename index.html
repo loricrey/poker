@@ -60,13 +60,20 @@ label{font-size:14px;color:var(--mute);display:grid;gap:4px}
 <section id="home" hidden>
   <div class="panel">
     <h2>Ton pseudo</h2>
-    <input id="nick" maxlength="16" placeholder="Ex. Loric" autocomplete="nickname">
+    <input id="nick" maxlength="16" placeholder="Ex. Loric" autocomplete="off">
+    <div id="inviteBox" hidden>
+      <p class="warn">Tu es invité. Mets ton pseudo puis rejoins la table.</p>
+      <button class="b gold" style="width:100%;margin-top:6px" id="inviteBtn" data-a="joinTable">Rejoindre la table</button>
+      <button class="b sm ghost" style="width:100%;margin-top:10px" data-a="showCreate">Non, créer ma propre table</button>
+    </div>
+    <div id="normalBox">
     <div id="resume"></div>
-    <div class="or">nouvelle table</div>
-    <button class="b gold" style="width:100%" data-a="create">Créer une table</button>
-    <div class="or">ou rejoindre tes potes</div>
-    <div class="join"><input id="code" maxlength="4" placeholder="CODE" autocomplete="off" autocapitalize="characters" inputmode="text"><button class="b" data-a="joinTable">Rejoindre</button></div>
-    <p>Pas de compte : celui qui crée la table reçoit un code à 4 lettres et le partage. Son téléphone sert de serveur, il doit garder la page ouverte pendant la partie.</p>
+    <div class="or">rejoindre tes potes</div>
+    <div class="join"><input id="code" maxlength="4" placeholder="CODE" autocomplete="off" autocapitalize="characters" inputmode="text"><button class="b gold" data-a="joinTable">Rejoindre</button></div>
+    <div class="or">ou ouvrir une nouvelle table</div>
+    <button class="b" style="width:100%" data-a="create">Créer une table</button>
+    <p>Pas de compte : celui qui crée la table reçoit un code à 4 lettres et le partage. Son téléphone fait l'arbitre, il doit garder la page ouverte pendant la partie.</p>
+    </div>
   </div>
 </section>
 
@@ -119,7 +126,7 @@ input[type=range]{accent-color:var(--gold);min-height:36px;padding:0;border:0;ba
 <div id="bar"></div>
 <div id="dlg" hidden><div class="box"><p id="dlgT"></p><div class="acts"><button class="b ghost" data-a="dlgno">Annuler</button><button class="b gold" data-a="dlgok">Confirmer</button></div></div></div>
 
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.17.0/dist/mqtt.min.js"></script>
 <script>
 {
 const R='23456789TJQKA',SU={s:'♠',h:'♥',d:'♦',c:'♣'};
@@ -256,15 +263,35 @@ function force(s){
 }
 function resetGame(s){s.players.forEach(p=>p.stack=s.settings.start);s.phase='lobby';s.hand=null;s.button=null;s.handNo=0;return s}
 
-/* ---------- réseau : le téléphone du créateur héberge la partie ---------- */
-const PREFIX='pokerentreamis-v1-';
+/* ---------- réseau : relais MQTT public, le téléphone du créateur fait l'arbitre ---------- */
+const BASE='pokerentreamis/v2/';
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
 const ALPHA='ABCDEFGHJKLMNPQRSTUVWXYZ';
-let ME=null,S=null,isHost=false,code='',peer=null,conn=null,conns=new Map(),online=false,busy=false,raiseOpen=false,raiseTo=0,turnKey='',askFn=null,retryT=null,wake=null;
+let ME=null,SEC=null,S=null,isHost=false,code='',links=[],online=false,busy=false,raiseOpen=false,raiseTo=0,turnKey='',askFn=null,wake=null,lastState=0,helloT=null,pingT=null;
+const clients=new Map(),seenMid=new Set();
 const store={get:k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}},del:k=>{try{localStorage.removeItem(k)}catch(e){}}};
 ME=store.get('pk-id');if(!ME){ME='p'+Math.random().toString(36).slice(2,10);store.set('pk-id',ME)}
+SEC=store.get('pk-sec');if(!SEC){SEC=crypto.getRandomValues(new Uint32Array(3)).join('-');store.set('pk-sec',SEC)}
 const setStatus=t=>$('status').textContent=t;
 const view=()=>S||fresh();
 const shareUrl=()=>location.origin+location.pathname+'#'+code;
+const T=p=>BASE+code+'/'+p;
+const mid=()=>Math.random().toString(36).slice(2,12);
+
+function pub(topic,obj){const s=JSON.stringify({...obj,mid:obj.mid||mid()});let ok=false;for(const l of links)if(l.connected){l.publish(topic,s,{qos:0});ok=true}return ok}
+function fresh1(m){if(!m||!m.mid||seenMid.has(m.mid))return false;seenMid.add(m.mid);if(seenMid.size>800)seenMid.delete(seenMid.values().next().value);return true}
+function openLinks(onConnect,onMsg){
+  closeLinks();
+  links=BROKERS.map(u=>{
+    const l=mqtt.connect(u,{clientId:'pk'+mid(),keepalive:20,reconnectPeriod:2500,connectTimeout:8000,clean:true});
+    l.on('connect',()=>{online=true;onConnect(l);render()});
+    l.on('message',(tp,buf)=>{let m=null;try{m=JSON.parse(buf.toString())}catch(e){return}if(fresh1(m))onMsg(m)});
+    l.on('close',()=>{online=links.some(x=>x.connected);render()});
+    l.on('error',()=>{});
+    return l;
+  });
+}
+function closeLinks(){for(const l of links)try{l.end(true)}catch(e){}links=[];online=false}
 
 function apply(s,pid,m){
   switch(m.t){
@@ -279,88 +306,82 @@ function apply(s,pid,m){
   }
   return null;
 }
+function onlineIds(){const now=Date.now();return [ME,...[...clients.entries()].filter(([,c])=>now-c.seen<30000).map(([id])=>id)]}
 function hide(s,pid){
   const c=structuredClone(s);
   if(c.hand){delete c.hand.deck;for(const [id,h] of Object.entries(c.hand.ps)){if(id!==pid&&!(c.hand.showdown&&!h.folded))h.cards=null}}
-  c.age=c.hand?Date.now()-c.hand.turnAt:0;
-  c.online=[ME,...[...conns.entries()].filter(([k])=>k.open).map(([,v])=>v)];
+  c.age=c.hand?Date.now()-c.hand.turnAt:0;c.online=onlineIds();
   return c;
 }
-function broadcast(){for(const [k,pid] of conns)if(k.open&&pid)try{k.send({t:'state',s:hide(S,pid)})}catch(e){}}
+function sendTo(pid){const c=clients.get(pid);if(c)pub(T('c/'+c.sec),{t:'state',s:hide(view(),pid)})}
+function broadcast(){for(const pid of clients.keys())sendTo(pid)}
+function saveHost(){store.set('pk-host',{code,state:S,clients:[...clients.entries()].map(([id,c])=>[id,c.sec])})}
 function hostApply(pid,m){
   const ns=apply(structuredClone(view()),pid,m);
   if(!ns)return;
-  ns.v=(S?.v||0)+1;S=ns;store.set('pk-host',{code,state:S});broadcast();render();
+  ns.v=(S?.v||0)+1;S=ns;saveHost();broadcast();render();
 }
 function send(m){
   if(isHost){hostApply(ME,m);return}
-  if(conn?.open){conn.send(m)}else setStatus('Pas connecté à la table, reconnexion…');
+  if(!pub(T('h'),{...m,pid:ME,sec:SEC}))setStatus('Pas connecté au relais, reconnexion…');
 }
 
 function newCode(){let c='';for(let i=0;i<4;i++)c+=ALPHA[rnd(ALPHA.length)];return c}
-function hostOpen(c,state,isNew){
-  isHost=true;code=c;S=state||fresh();store.set('pk-host',{code,state:S});store.del('pk-join');
-  enterGame();setStatus('Ouverture de la table…');
-  peer?.destroy();peer=new Peer(PREFIX+code);
-  peer.on('open',()=>{online=true;setStatus(`Table ${code} ouverte · garde cette page à l’écran`);render()});
-  peer.on('connection',k=>{
-    conns.set(k,null);
-    k.on('data',m=>{
-      if(!m||typeof m!=='object')return;
-      if(m.t==='hello'){conns.set(k,String(m.pid||'').slice(0,40));k.send({t:'state',s:hide(view(),conns.get(k))});broadcast();render();return}
-      const pid=conns.get(k);if(pid)hostApply(pid,m);
-    });
-    k.on('close',()=>{conns.delete(k);broadcast();render()});
-    k.on('error',()=>{});
+function hostOpen(c,saved){
+  if(typeof mqtt==='undefined'){setStatus('Le module réseau n’a pas chargé. Vérifie ta connexion et recharge.');return}
+  isHost=true;code=c;S=saved?.state||fresh();clients.clear();
+  for(const [id,sec] of saved?.clients||[])clients.set(id,{sec,seen:0});
+  saveHost();store.del('pk-join');enterGame();setStatus('Ouverture de la table…');
+  openLinks(l=>{l.subscribe(T('h'));setStatus(`Table ${code} ouverte · garde cette page à l’écran`);broadcast()},m=>{
+    const pid=String(m.pid||'').slice(0,40),sec=String(m.sec||'').slice(0,60);if(!pid||!sec)return;
+    const c=clients.get(pid);
+    if(m.t==='hello'||m.t==='ping'){
+      const isNew=!c||c.sec!==sec;
+      if(c&&c.sec!==sec&&Date.now()-c.seen<30000)return;
+      clients.set(pid,{sec,seen:Date.now()});
+      if(isNew){saveHost();broadcast();render()}else if(m.t==='hello')sendTo(pid);
+      return;
+    }
+    if(!c||c.sec!==sec)return;
+    c.seen=Date.now();hostApply(pid,m);
   });
-  peer.on('disconnected',()=>{online=false;setStatus('Connexion au relais perdue, reconnexion…');setTimeout(()=>{try{peer.reconnect()}catch(e){}},1500)});
-  peer.on('error',e=>{
-    if(e.type==='unavailable-id'){
-      if(isNew)hostOpen(newCode(),S,true);
-      else{setStatus(`Récupération du code ${code}… (jusqu'à une minute)`);clearTimeout(retryT);retryT=setTimeout(()=>hostOpen(code,S),4000)}
-    }else if(['network','server-error','socket-error','socket-closed'].includes(e.type)){online=false;setStatus('Réseau indisponible, nouvel essai…');clearTimeout(retryT);retryT=setTimeout(()=>hostOpen(code,S),4000)}
-  });
+  clearInterval(pingT);pingT=setInterval(()=>{broadcast();render()},10000);
 }
 function clientOpen(c){
-  isHost=false;code=c;store.set('pk-join',{code});store.del('pk-host');
+  if(typeof mqtt==='undefined'){setStatus('Le module réseau n’a pas chargé. Vérifie ta connexion et recharge.');return}
+  isHost=false;code=c;S=null;lastState=0;store.set('pk-join',{code});store.del('pk-host');
   enterGame();setStatus(`Connexion à la table ${code}…`);
-  peer?.destroy();peer=new Peer();
-  peer.on('open',connect);
-  peer.on('disconnected',()=>setTimeout(()=>{try{peer.reconnect()}catch(e){}},1500));
-  peer.on('error',e=>{
-    if(e.type==='peer-unavailable'){online=false;setStatus(`Table ${code} introuvable. L'hôte a-t-il la page ouverte ? Nouvel essai…`);clearTimeout(retryT);retryT=setTimeout(connect,3000)}
-    else if(['network','server-error','socket-error','socket-closed'].includes(e.type)){online=false;setStatus('Réseau indisponible, nouvel essai…');clearTimeout(retryT);retryT=setTimeout(()=>clientOpen(code),4000)}
+  const hello=()=>{const n=($('nick').value||store.get('pk-nick')||'').trim();pub(T('h'),{t:'hello',pid:ME,sec:SEC});if(n)pub(T('h'),{t:'join',name:n,pid:ME,sec:SEC})};
+  openLinks(l=>{l.subscribe(T('c/'+SEC));setTimeout(hello,300)},m=>{
+    if(m.t!=='state'||!m.s)return;
+    if(S&&(m.s.v||0)<(S.v||0)&&Date.now()-lastState<15000)return;
+    S=m.s;if(S.hand)S.hand.turnAt=Date.now()-(S.age||0);
+    lastState=Date.now();setStatus(`Connecté à la table ${code}`);render();
   });
-}
-function connect(){
-  if(!peer||peer.destroyed)return;
-  if(peer.disconnected){try{peer.reconnect()}catch(e){}}
-  conn?.close();
-  const k=peer.connect(PREFIX+code,{reliable:true});conn=k;
-  k.on('open',()=>{
-    online=true;setStatus(`Connecté à la table ${code}`);
-    k.send({t:'hello',pid:ME});
-    const n=($('nick').value||store.get('pk-nick')||'').trim();if(n)k.send({t:'join',name:n});
-  });
-  k.on('data',m=>{if(m?.t==='state'){S=m.s;if(S.hand)S.hand.turnAt=Date.now()-(S.age||0);render()}});
-  k.on('close',()=>{if(conn!==k)return;online=false;setStatus('Connexion perdue, reconnexion…');render();clearTimeout(retryT);retryT=setTimeout(connect,2000)});
-  k.on('error',()=>{});
+  clearInterval(helloT);helloT=setInterval(()=>{
+    if(!online)return;
+    const quiet=Date.now()-lastState;
+    if(quiet>6000){pub(T('h'),{t:'hello',pid:ME,sec:SEC});if(quiet>9000)setStatus(`La table ${code} ne répond pas. Celui qui l’a créée doit garder la page ouverte à l’écran.`)}
+    else pub(T('h'),{t:'ping',pid:ME,sec:SEC});
+  },3000);
 }
 function leaveAll(){
-  clearTimeout(retryT);
-  if(!isHost&&conn?.open)conn.send({t:'leave'});
-  setTimeout(()=>{peer?.destroy();peer=null;conn=null;conns.clear()},300);
-  store.del('pk-host');store.del('pk-join');S=null;code='';isHost=false;online=false;
+  if(!isHost)send({t:'leave'});
+  clearInterval(helloT);clearInterval(pingT);
+  setTimeout(closeLinks,400);
+  store.del('pk-host');store.del('pk-join');S=null;code='';isHost=false;clients.clear();
   history.replaceState(null,'',location.pathname);showHome();
 }
 async function keepAwake(){try{if(!wake&&navigator.wakeLock&&document.visibilityState==='visible'){wake=await navigator.wakeLock.request('screen');wake.addEventListener('release',()=>wake=null)}}catch(e){}}
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&code){keepAwake();if(!isHost&&!conn?.open)connect()}});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&code){keepAwake();for(const l of links)if(!l.connected)try{l.reconnect()}catch(e){}}});
 function enterGame(){$('home').hidden=true;$('game').hidden=false;history.replaceState(null,'','#'+code);keepAwake();render()}
 function showHome(){
   $('home').hidden=false;$('game').hidden=true;
   const h=store.get('pk-host');
-  $('resume').innerHTML=h?.code?`<button class="b" style="width:100%;margin-top:10px" data-a="resume">Reprendre ma table ${esc(h.code)}</button>`:'';
-  const hc=location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g,'').slice(0,4);if(hc)$('code').value=hc;
+  const hc=location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g,'').slice(0,4);
+  $('resume').innerHTML=h?.code&&!hc?`<button class="b" style="width:100%;margin-top:10px" data-a="resume">Reprendre ma table ${esc(h.code)}</button>`:'';
+  $('inviteBox').hidden=!hc;$('normalBox').hidden=!!hc;
+  if(hc){$('code').value=hc;$('inviteBtn').textContent=`Rejoindre la table ${hc}`}
   setStatus(hc?`Invitation à la table ${hc}`:'Crée une table ou rejoins tes potes');
   render();
 }
@@ -463,9 +484,9 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-a]');if(!b||b.disabled)return;
   const a=b.dataset.a;
   if(a==='dlgno'||a==='dlgok'){$('dlg').hidden=true;const f=askFn;askFn=null;if(a==='dlgok'&&f)f();return}
-  if(typeof Peer==='undefined'&&['create','joinTable','resume'].includes(a)){setStatus('Le module réseau n’a pas chargé. Vérifie ta connexion et recharge.');return}
-  if(a==='create'){const n=getNick();if(!n){$('nick').focus();return}hostOpen(newCode(),join(fresh(),ME,n),true)}
-  else if(a==='resume'){const h=store.get('pk-host');if(h?.code)hostOpen(h.code,h.state)}
+    if(a==='create'){const n=getNick();if(!n){$('nick').focus();return}hostOpen(newCode(),{state:join(fresh(),ME,n)})}
+  else if(a==='resume'){const h=store.get('pk-host');if(h?.code)hostOpen(h.code,h)}
+  else if(a==='showCreate'){history.replaceState(null,'',location.pathname);$('code').value='';showHome()}
   else if(a==='joinTable'){const n=getNick();const c=$('code').value.toUpperCase().replace(/[^A-Z]/g,'');if(!n){$('nick').focus();return}if(c.length!==4){$('code').focus();return}clientOpen(c)}
   else if(a==='sit'){const n=getNick();if(n)send({t:'join',name:n})}
   else if(a==='share'){
@@ -496,8 +517,7 @@ setInterval(()=>{if(code&&LIVE.includes(view().phase))render()},5000);
 
 $('nick').value=store.get('pk-nick')||'';
 const hc=location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g,'').slice(0,4),j=store.get('pk-join'),hh=store.get('pk-host');
-if(typeof Peer==='undefined')showHome();
-else if(hh?.code&&(!hc||hc===hh.code))hostOpen(hh.code,hh.state);
+if(hh?.code&&(!hc||hc===hh.code))hostOpen(hh.code,hh);
 else if(j?.code&&(!hc||hc===j.code))clientOpen(j.code);
 else showHome();
 }
